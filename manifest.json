@@ -6,19 +6,22 @@
   "permissions": [],
   "host_permissions": [
     "https://m365.cloud.microsoft/*",
+    "https://copilot.cloud.microsoft/*",
     "https://chatgpt.com/*"
   ],
   "web_accessible_resources": [{
     "resources": ["dist/fonts/*"],
     "matches": [
       "https://m365.cloud.microsoft/*",
+      "https://copilot.cloud.microsoft/*",
       "https://chatgpt.com/*"
     ]
   }],
   "content_scripts": [
     {
       "matches": [
-        "https://m365.cloud.microsoft/*"
+        "https://m365.cloud.microsoft/*",
+        "https://copilot.cloud.microsoft/*"
       ],
       "js": [
         "dist/preview-renderer.js",

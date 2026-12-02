@@ -205,6 +205,37 @@ test("formats lossy Copilot text caches without changing their stored text", () 
   dom.window.close();
 });
 
+test("the new Copilot home loads the Navigator with the Copilot provider", async () => {
+  const url = "https://copilot.cloud.microsoft/home?auth=2&redirfrom=mcmToCcm";
+  const matchPattern = `${new URL(url).origin}/*`;
+  const manifest = require("../manifest.json");
+  assert.ok(manifest.host_permissions.includes(matchPattern));
+  assert.ok(manifest.web_accessible_resources.some(({ matches, resources }) =>
+    matches.includes(matchPattern) && resources.includes("dist/fonts/*")));
+  const entry = manifest.content_scripts.find(({ matches }) => matches.includes(matchPattern));
+  assert.ok(entry, "the Copilot content scripts match the new domain");
+  assert.ok(entry.css.includes("dist/katex.css"));
+
+  const dom = new JSDOM("<!doctype html><html><body></body></html>", {
+    url,
+    runScripts: "outside-only"
+  });
+  try {
+    dom.window.indexedDB = new IDBFactory();
+    for (const script of entry.js) {
+      dom.window.eval(readFileSync(path.join(__dirname, "..", script), "utf8"));
+    }
+
+    await waitFor(() => dom.window.__AI_CONVERSATION_NAVIGATOR__?.state.currentSession,
+      "the Navigator selects a provider on the new Copilot home");
+    assert.equal(dom.window.__AI_CONVERSATION_NAVIGATOR__.state.currentSession.platform, "copilot");
+    assert.ok(dom.window.document.getElementById("ai-conversation-navigator"));
+    assert.ok(dom.window.__ACN_CONTENT_ADAPTERS__?.copilot);
+  } finally {
+    dom.window.close();
+  }
+});
+
 test("cached preview displays rendered Markdown and equations", async () => {
   const dom = new JSDOM(`<!doctype html><html><body>
     <div data-testid="m365-chat-llm-web-ui-chat-message" data-message-index="0">

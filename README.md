@@ -32,8 +32,10 @@
 3. 开启 Developer mode
 4. 点击 Load unpacked
 5. 选择本仓库根目录
-6. 打开 https://m365.cloud.microsoft/chat 或 https://chatgpt.com/ 并进入一个对话
+6. 打开 [Microsoft 365 Copilot](https://copilot.cloud.microsoft/home?auth=2&redirfrom=mcmToCcm) 或 [ChatGPT](https://chatgpt.com/) 并进入一个对话。Copilot 旧地址 https://m365.cloud.microsoft/chat 也受支持。
 7. 展开页面右下角的 Navigator 面板
+
+已安装本扩展时，更新代码后请在扩展管理页点击「重新加载」，再刷新 Copilot 页面。
 
 ## 开发
 

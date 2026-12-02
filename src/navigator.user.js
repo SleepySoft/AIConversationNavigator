@@ -4,6 +4,7 @@
 // @version      0.5.1
 // @description  AI conversation collection, outline, coverage, persistence, and export
 // @match        https://m365.cloud.microsoft/*
+// @match        https://copilot.cloud.microsoft/*
 // @match        https://chatgpt.com/*
 // @run-at       document-idle
 // @grant        none
@@ -38,7 +39,8 @@
   let saveTimer = 0;
   class CopilotProvider {
     match() {
-      return location.hostname.includes("m365.cloud.microsoft");
+      return location.hostname === "m365.cloud.microsoft" ||
+        location.hostname === "copilot.cloud.microsoft";
     }
 
     getPlatform() {

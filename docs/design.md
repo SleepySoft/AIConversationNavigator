@@ -70,8 +70,8 @@ class CopilotProvider extends Provider {
 
     match() {
 
-        return location.hostname
-            .includes("m365.cloud.microsoft");
+        return location.hostname === "m365.cloud.microsoft" ||
+            location.hostname === "copilot.cloud.microsoft";
     }
 
     getConversationId() {
