@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AI Conversation Navigator
 // @namespace    https://github.com/local/ai-conversation-navigator
-// @version      0.5.5
+// @version      0.5.6
 // @description  AI conversation collection, outline, coverage, persistence, and export
 // @match        https://m365.cloud.microsoft/*
 // @match        https://copilot.cloud.microsoft/*
@@ -19,7 +19,7 @@
   }
 
   const PANEL_ID = "ai-conversation-navigator";
-  const SCRIPT_VERSION = "0.5.5";
+  const SCRIPT_VERSION = "0.5.6";
   const CHATGPT_CACHE_VERSION = 1;
   const STORAGE_NAME = "ai-conversation-navigator";
   const SESSION_STORE = "sessions";
@@ -279,6 +279,9 @@
     getMessageNodes() {
       return Array.from(document.querySelectorAll("[data-talvt-turn-state]"))
         .filter((node) => {
+          const { assistantNodes } = this.getContentTargets(node);
+          if (!this.extractUserContent(node) && !assistantNodes.some((reply) =>
+            reply.textContent.trim() || reply.querySelector("svg,img,math"))) return false;
           // The URL can change before React removes the outgoing conversation.
           // A reused node is eligible again once its message identity changes.
           const owner = node.dataset.acnSession;
@@ -309,6 +312,12 @@
     }
 
     getStableNodeKey(node) {
+      // Real ChatGPT keys share the user message UUID across user, reasoning
+      // and assistant units. The user bubble may not exist yet while streaming.
+      const unit = node.querySelector("[data-chatgpt-search-unit-key]");
+      const turnId = unit?.getAttribute("data-chatgpt-search-unit-key")
+        ?.match(/^([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}):\d+:(?:user|assistant)$/i)?.[1];
+      if (turnId) return `user:${turnId}`;
       const user = node.querySelector('[data-chatgpt-search-unit-key$=":user"]');
       const userId = user?.getAttribute("data-chatgpt-search-message-ids") ||
         node.querySelector('[data-message-author-role="user"][data-message-id]')?.getAttribute("data-message-id");
@@ -319,11 +328,68 @@
       return ids.length ? ids.join(",") : "";
     }
 
-    getTurnNumber(node) {
-      const unit = node.querySelector("[data-chatgpt-search-unit-key]");
-      const key = unit?.getAttribute("data-chatgpt-search-unit-key") || "";
-      const match = key.match(/turn-(\d+):/);
-      return match ? Number(match[1]) : null;
+    repairStreamingTurn(session, node) {
+      const keys = [this.getStableNodeKey(node)];
+      const assistantIds = Array.from(node.querySelectorAll(
+        '[data-chatgpt-search-unit-key$=":assistant"][data-chatgpt-search-message-ids]'
+      ), (unit) => unit.getAttribute("data-chatgpt-search-message-ids"));
+      // Older captures used these reply IDs until the user bubble appeared.
+      keys.push(assistantIds.join(","), ...assistantIds);
+      const indexes = new Set(keys.filter(Boolean)
+        .map((key) => session.stableNodeKeys.get(key)).filter(Number.isInteger));
+      if (indexes.size < 2) return;
+      const userIndexes = Array.from(indexes).filter((index) => session.messageMap.has(`${index}|user`));
+      if (userIndexes.length !== 1) return;
+
+      const target = Math.min(...indexes);
+      const parts = session.messages.filter((message) => indexes.has(message.index));
+      const merged = [];
+      for (const role of ["user", "assistant"]) {
+        const part = parts.filter((message) => message.role === role)
+          .sort((a, b) => b.content.length - a.content.length)[0];
+        if (part) merged.push(createMessage(target, role, part.content, part.format));
+      }
+      session.messages = session.messages.filter((message) => !indexes.has(message.index)).concat(merged);
+      const ordered = Array.from(new Set(session.messages.map((message) => message.index))).sort((a, b) => a - b);
+      const remap = new Map(ordered.map((index, position) => [index, position]));
+      session.messages = session.messages.map((message) =>
+        createMessage(remap.get(message.index), message.role, message.content, message.format));
+      session.messageMap = new Map(session.messages.map((message) => [message.key, message]));
+      for (const [key, index] of session.stableNodeKeys) {
+        session.stableNodeKeys.set(key, remap.get(indexes.has(index) ? target : index) ?? index);
+      }
+      session.reindexed = true;
+    }
+
+    preserveUnpairedReplies(session, nodes) {
+      const userIndexes = session.messages.filter((message) => message.role === "user")
+        .map((message) => message.index);
+      const lastUser = Math.max(-1, ...userIndexes);
+      const liveIndexes = new Set(nodes.map((node) =>
+        session.stableNodeKeys.get(this.getStableNodeKey(node))));
+      const unpaired = session.messages.filter((message) => message.role === "assistant" &&
+        !session.messageMap.has(`${message.index}|user`) && message.index < lastUser &&
+        !liveIndexes.has(message.index));
+      if (!unpaired.length) return;
+
+      // A historical assistant-only placeholder must not consume a question
+      // number. Preserve it separately when no live message ID can pair it.
+      const backup = session.recoveryBackup || {
+        id: session.id, title: session.title, platform: session.platform, messages: []
+      };
+      session.recoveryBackup = { ...backup, messages: backup.messages.concat(unpaired) };
+      const removed = new Set(unpaired.map((message) => message.index));
+      session.messages = session.messages.filter((message) => !removed.has(message.index));
+      const ordered = Array.from(new Set(session.messages.map((message) => message.index))).sort((a, b) => a - b);
+      const remap = new Map(ordered.map((index, position) => [index, position]));
+      session.messages = session.messages.map((message) =>
+        createMessage(remap.get(message.index), message.role, message.content, message.format));
+      session.messageMap = new Map(session.messages.map((message) => [message.key, message]));
+      for (const [key, index] of session.stableNodeKeys) {
+        if (removed.has(index)) session.stableNodeKeys.delete(key);
+        else session.stableNodeKeys.set(key, remap.get(index) ?? index);
+      }
+      session.reindexed = true;
     }
 
     extractUserContent(node, userNodes = null) {
@@ -354,6 +420,9 @@
       if (!session) {
         return nodes;
       }
+
+      nodes.forEach((node) => this.repairStreamingTurn(session, node));
+      this.preserveUnpairedReplies(session, nodes);
 
       const normalize = (content) => content.replace(/\s+/g, " ").trim();
       const usersByContent = new Map();
@@ -398,13 +467,10 @@
           index = parsedIndex;
         }
 
-        if (index === null) {
-          const turn = session.recoveringCache ? null : this.getTurnNumber(node);
-          // Search-unit turn numbers are rendering hints, not persistent IDs.
-          // Never overwrite a cached turn merely because this hint was reused.
-          if (turn !== null && (session.messages.length === 0 || turn <= nextIndex) &&
-            !session.messageMap.has(`${turn}|user`) &&
-            !session.messageMap.has(`${turn}|assistant`)) index = turn;
+        if (index === null && Number.isInteger(parsedIndex) && parsedIndex >= 0 &&
+          node.dataset.acnSession === session.id && !session.messageMap.has(`${parsedIndex}|user`)) {
+          // An assistant-only provisional turn acquires its user identity.
+          index = parsedIndex;
         }
 
         if (index === null || assigned.has(index)) {
@@ -647,7 +713,8 @@
     }
 
     const messages = provider.collectVisibleMessages();
-    let structureChanged = false;
+    let structureChanged = Boolean(session.reindexed);
+    delete session.reindexed;
     let contentChanged = false;
     let formatChanged = false;
     session.visibleMap.clear();
@@ -676,7 +743,15 @@
       }
     });
 
-    const titleChanged = updateImageConversationTitle(session);
+    let titleChanged = false;
+    if (session.platform === "chatgpt" && provider.getMessageNodes().length) {
+      const title = provider.getConversationTitle();
+      if (title && title !== session.title) {
+        session.title = title;
+        titleChanged = true;
+      }
+    }
+    titleChanged = updateImageConversationTitle(session) || titleChanged;
 
     if (structureChanged || titleChanged) {
       session.updatedAt = Date.now();
@@ -795,6 +870,9 @@
       subtree: true,
       characterData: true
     });
+    if (document.head) observer.observe(document.head, {
+      childList: true, subtree: true, characterData: true
+    });
   }
 
   function monitorScroll() {
@@ -822,7 +900,7 @@
   }
 
   function serializeSession(session) {
-    const { stableNodeKeys, recoveringCache, cacheNeedsSave, ...record } = session;
+    const { stableNodeKeys, cacheNeedsSave, reindexed, ...record } = session;
 
     return {
       ...record,
@@ -865,7 +943,6 @@
     if (session.platform === "chatgpt") {
       session.cacheVersion = CHATGPT_CACHE_VERSION;
       session.recoveryBackup = record.recoveryBackup || null;
-      session.recoveringCache = Boolean(session.recoveryBackup);
       if (record.cacheVersion !== CHATGPT_CACHE_VERSION) {
         // Older versions could persist messages under the wrong conversation.
         // Their membership cannot be inferred from cached text. Keep a backup
@@ -883,7 +960,6 @@
         session.messages = [];
         session.messageMap = new Map();
         session.stableNodeKeys = new Map();
-        session.recoveringCache = true;
         session.cacheNeedsSave = true;
       }
     }

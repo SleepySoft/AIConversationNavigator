@@ -843,3 +843,116 @@ test("ChatGPT rebuilds previously contaminated disk caches and preserves an expo
     assert.equal(dom.window.document.querySelectorAll(".acn-outline-item").length, 1);
   } finally { dom.window.close(); }
 });
+
+test("ChatGPT streaming reply keeps one turn as an assistant placeholder acquires its user identity", async () => {
+  const dom = await bootChatGPT(new IDBFactory(),
+    chatGPTTurn(0, "old-user-1", "Earlier question 1") + chatGPTTurn(1, "old-user-2", "Earlier question 2"));
+  try {
+    const navigator = dom.window.__AI_CONVERSATION_NAVIGATOR__;
+    const main = dom.window.document.querySelector("main");
+    main.insertAdjacentHTML("beforeend", '<div data-talvt-turn-state="in-progress"></div>');
+    navigator.collect();
+    const turn = main.lastElementChild;
+    turn.innerHTML = '<div data-chatgpt-search-unit-key="09d143f6-0327-489d-ba80-ea5d5bb6a171:2:assistant" data-chatgpt-search-message-ids="reply-id reply-id"><div data-response-body="reply-id">Partial answer</div></div>';
+    navigator.collect();
+    turn.insertAdjacentHTML("afterbegin", '<div data-chatgpt-search-unit-key="09d143f6-0327-489d-ba80-ea5d5bb6a171:0:user" data-chatgpt-search-message-ids="09d143f6-0327-489d-ba80-ea5d5bb6a171"><div data-user-message-bubble="true">New question</div></div>');
+    navigator.collect();
+    assert.equal(navigator.state.currentSession.messages.length, 6);
+    assert.equal(navigator.state.currentSession.messageMap.get("2|user")?.content, "New question");
+    assert.equal(turn.dataset.acnIndex, "2");
+    assert.deepEqual(Array.from(dom.window.document.querySelectorAll(".acn-outline-no"), n => n.textContent),
+      ["#001", "#002", "#003"]);
+    assert.equal(navigator.state.currentSession.coverage.maxIndex, 2);
+  } finally { dom.window.close(); }
+});
+
+test("ChatGPT ignores empty turn placeholders and temporary search-unit turn numbers", async () => {
+  const dom = await bootChatGPT(new IDBFactory(),
+    chatGPTTurn(0, "old-user-1", "Earlier question 1") + chatGPTTurn(1, "old-user-2", "Earlier question 2"));
+  try {
+    const navigator = dom.window.__AI_CONVERSATION_NAVIGATOR__;
+    const main = dom.window.document.querySelector("main");
+    main.insertAdjacentHTML("beforeend", '<div data-talvt-turn-state="in-progress"></div>');
+    navigator.collect();
+    const placeholder = main.lastElementChild;
+    const template = dom.window.document.createElement("div");
+    template.innerHTML = chatGPTTurn(99, "new-user", "New question");
+    placeholder.innerHTML = template.firstElementChild.innerHTML;
+    navigator.collect();
+    assert.equal(placeholder.dataset.acnIndex, "2");
+    assert.equal(navigator.state.currentSession.messages.length, 6);
+  } finally { dom.window.close(); }
+});
+
+test("ChatGPT repairs a persisted assistant-only duplicate without discarding earlier turns", async () => {
+  const factory = new IDBFactory();
+  const userId = "09d143f6-0327-489d-ba80-ea5d5bb6a171";
+  const messages = [
+    { index: 0, role: "user", content: "Earlier question 1" },
+    { index: 0, role: "assistant", content: "Earlier answer 1" },
+    { index: 1, role: "user", content: "Earlier question 2" },
+    { index: 1, role: "assistant", content: "Earlier answer 2" },
+    { index: 2, role: "assistant", content: "Partial answer" },
+    { index: 3, role: "user", content: "New question" },
+    { index: 3, role: "assistant", content: "Partial answer, now completed" }
+  ];
+  await sessionRecord(factory, {
+    id: "refresh-test", platform: "chatgpt", title: "Previous conversation title", cacheVersion: 1,
+    messages, stableNodeKeys: [["user:old-user-1", 0], ["user:old-user-2", 1],
+      ["reply-id reply-id", 2], [`user:${userId}`, 3]]
+  });
+  const markup = chatGPTTurn(1, "old-user-2", "Earlier question 2", "Earlier answer 2") +
+    `<div data-talvt-turn-state="complete">
+      <div data-chatgpt-search-unit-key="${userId}:0:user" data-chatgpt-search-message-ids="${userId}"><div data-user-message-bubble="true">New question</div></div>
+      <div data-chatgpt-search-unit-key="${userId}:2:assistant" data-chatgpt-search-message-ids="reply-id reply-id"><div data-response-body="reply-id">Partial answer, now completed</div></div>
+    </div>`;
+  const dom = await bootChatGPT(factory, markup);
+  try {
+    const navigator = dom.window.__AI_CONVERSATION_NAVIGATOR__;
+    const session = navigator.state.currentSession;
+    assert.equal(session.messages.length, 6);
+    assert.equal(session.messageMap.get("0|user").content, "Earlier question 1");
+    assert.equal(session.messageMap.get("2|user").content, "New question");
+    assert.equal(session.messageMap.get("2|assistant").content, "Partial answer, now completed");
+    assert.deepEqual(Array.from(dom.window.document.querySelectorAll(".acn-outline-no"), n => n.textContent),
+      ["#001", "#002", "#003"]);
+    dom.window.document.title = "Correct current conversation title";
+    await waitFor(() => session.title === "Correct current conversation title",
+      "document title changes update the current session", 2000);
+    assert.match(dom.window.document.querySelector(".acn-section .acn-title").textContent, /Correct current/);
+    await waitFor(async () => (await sessionRecord(factory))?.messages?.length === 6,
+      "the repaired cache is saved", 2500);
+  } finally { dom.window.close(); }
+});
+
+test("ChatGPT preserves an unidentifiable orphan reply in backup and closes its numbering gap", async () => {
+  const factory = new IDBFactory();
+  await sessionRecord(factory, {
+    id: "refresh-test", platform: "chatgpt", title: "Current conversation", cacheVersion: 1,
+    messages: [
+      { index: 0, role: "user", content: "Earlier question 1" },
+      { index: 0, role: "assistant", content: "Earlier answer 1" },
+      { index: 1, role: "user", content: "Earlier question 2" },
+      { index: 1, role: "assistant", content: "Earlier answer 2" },
+      { index: 2, role: "assistant", content: "Unknown intermediate reply" },
+      { index: 3, role: "user", content: "New question" },
+      { index: 3, role: "assistant", content: "New answer" }
+    ], stableNodeKeys: [["user:old-user-1", 0], ["user:old-user-2", 1],
+      ["obsolete-reply-id", 2], ["user:new-user", 3]]
+  });
+  const dom = await bootChatGPT(factory, chatGPTTurn(1, "old-user-2", "Earlier question 2") +
+    chatGPTTurn(3, "new-user", "New question", "New answer"));
+  try {
+    const navigator = dom.window.__AI_CONVERSATION_NAVIGATOR__;
+    const session = navigator.state.currentSession;
+    assert.equal(session.messages.length, 6);
+    assert.equal(session.messageMap.get("2|user").content, "New question");
+    assert.equal(session.recoveryBackup.messages[0].content, "Unknown intermediate reply");
+    assert.equal(session.stableNodeKeys.has("obsolete-reply-id"), false);
+    assert.deepEqual(Array.from(dom.window.document.querySelectorAll(".acn-outline-no"), n => n.textContent),
+      ["#001", "#002", "#003"]);
+    navigator.collect();
+    assert.equal(session.recoveryBackup.messages.length, 1, "backup is not duplicated by repeated collection");
+    assert.equal(session.messages.length, 6);
+  } finally { dom.window.close(); }
+});
