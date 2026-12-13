@@ -1,7 +1,7 @@
 {
   "name": "ai-conversation-navigator",
   "private": true,
-  "version": "0.5.3",
+  "version": "0.5.4",
   "scripts": {
     "build": "node scripts/build.mjs",
     "test": "npm run build && node --test"

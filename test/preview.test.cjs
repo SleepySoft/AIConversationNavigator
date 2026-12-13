@@ -611,7 +611,7 @@ function chatGPTTurn(turn, userId, prompt, reply = "Answer", responseId = "answe
   </div>`;
 }
 
-async function sessionRecord(factory, record) {
+async function sessionRecord(factory, record, id = "refresh-test") {
   return new Promise((resolve, reject) => {
     const request = factory.open("ai-conversation-navigator", 1);
     request.onupgradeneeded = () => request.result.createObjectStore("sessions", { keyPath: "id" });
@@ -620,7 +620,7 @@ async function sessionRecord(factory, record) {
       const db = request.result;
       const transaction = db.transaction("sessions", record ? "readwrite" : "readonly");
       const store = transaction.objectStore("sessions");
-      const operation = record ? store.put(record) : store.get("refresh-test");
+      const operation = record ? store.put(record) : store.get(id);
       transaction.oncomplete = () => { db.close(); resolve(operation.result); };
       transaction.onerror = () => { db.close(); reject(transaction.error); };
     };
@@ -694,5 +694,102 @@ test("ChatGPT retains repeated prompts and stable indexes across partial reloads
     assert.equal(navigator.state.currentSession.messageMap.get("2|user").content, "Same question");
     navigator.collect();
     assert.equal(navigator.state.currentSession.messages.length, 6);
+  } finally { dom.window.close(); }
+});
+
+test("ChatGPT SPA navigation isolates caches when the new DOM arrives before the route poll", async () => {
+  const dom = await bootChatGPT(new IDBFactory(), chatGPTTurn(0, "a-user", "Conversation A"));
+  try {
+    const navigator = dom.window.__AI_CONVERSATION_NAVIGATOR__;
+    const first = navigator.state.currentSession;
+    dom.window.document.querySelector("main").innerHTML = chatGPTTurn(0, "b-user", "Conversation B");
+    dom.window.history.pushState({}, "", "/c/conversation-b");
+    navigator.collect();
+    assert.equal(navigator.state.currentSession.id, "conversation-b");
+    assert.equal(first.messages.length, 2, "new messages never enter the previous conversation");
+    assert.equal(first.messageMap.get("0|user").content, "Conversation A");
+    assert.equal(navigator.state.currentSession.messages.length, 2);
+    assert.equal(navigator.state.currentSession.messageMap.get("0|user").content, "Conversation B");
+    assert.equal(dom.window.document.querySelectorAll(".acn-outline-item").length, 1);
+  } finally { dom.window.close(); }
+});
+
+test("ChatGPT SPA navigation ignores outgoing DOM, restores caches on back and saves both sessions", async () => {
+  const factory = new IDBFactory();
+  const dom = await bootChatGPT(factory, chatGPTTurn(0, "a-user", "Conversation A"));
+  try {
+    const navigator = dom.window.__AI_CONVERSATION_NAVIGATOR__;
+    const first = navigator.state.currentSession;
+    dom.window.history.pushState({}, "", "/c/conversation-b");
+    navigator.collect();
+    assert.equal(navigator.state.currentSession.id, "conversation-b");
+    assert.equal(navigator.state.currentSession.messages.length, 0, "old DOM is not collected into B");
+    assert.equal(dom.window.document.querySelectorAll(".acn-outline-item").length, 0);
+    dom.window.document.querySelector("main").innerHTML = chatGPTTurn(0, "b-user", "Conversation B");
+    navigator.collect();
+    const second = navigator.state.currentSession;
+    assert.equal(second.messages.length, 2);
+    dom.window.history.replaceState({}, "", "/c/refresh-test");
+    dom.window.dispatchEvent(new dom.window.PopStateEvent("popstate"));
+    navigator.collect();
+    assert.equal(navigator.state.currentSession, first);
+    assert.equal(first.messages.length, 2, "outgoing B DOM never enters restored A");
+    assert.equal(second.messages.length, 2);
+    dom.window.document.querySelector("main").innerHTML = chatGPTTurn(9, "a-user", "Conversation A");
+    navigator.collect();
+    assert.equal(first.messages.length, 2);
+    assert.equal(first.messageMap.get("0|user").content, "Conversation A");
+    await waitFor(async () => (await sessionRecord(factory))?.messages?.length === 2,
+      "the outgoing A session is saved during rapid navigation", 2500);
+    await waitFor(async () => (await sessionRecord(factory, null, "conversation-b"))?.messages?.length === 2,
+      "the outgoing B session is also saved", 2500);
+  } finally { dom.window.close(); }
+});
+
+test("ChatGPT SPA navigation starts a fresh New chat and retains it when a conversation ID is assigned", async () => {
+  const dom = await bootChatGPT(new IDBFactory(), chatGPTTurn(0, "a-user", "Conversation A"));
+  try {
+    const navigator = dom.window.__AI_CONVERSATION_NAVIGATOR__;
+    const main = dom.window.document.querySelector("main");
+    dom.window.history.pushState({}, "", "/");
+    assert.equal(navigator.state.currentSession.id, "unknown");
+    assert.equal(navigator.state.currentSession.messages.length, 0);
+    main.innerHTML = chatGPTTurn(0, "new-user", "New question");
+    navigator.collect();
+    assert.equal(navigator.state.currentSession.messages.length, 2);
+    dom.window.history.replaceState({}, "", "/c/new-conversation");
+    assert.equal(navigator.state.currentSession.id, "new-conversation");
+    assert.equal(navigator.state.currentSession.messages.length, 2);
+    assert.equal(main.querySelector("[data-talvt-turn-state]").dataset.acnSession, "new-conversation");
+    assert.equal(navigator.state.currentSession.messageMap.get("0|user").content, "New question");
+    dom.window.history.pushState({}, "", "/");
+    assert.equal(navigator.state.currentSession.messages.length, 0, "another New chat is empty again");
+    assert.equal(dom.window.document.querySelectorAll(".acn-outline-item").length, 0);
+    main.innerHTML = chatGPTTurn(0, "draft-user", "Unassigned draft");
+    navigator.collect();
+    dom.window.history.pushState({}, "", "/c/another-conversation");
+    assert.equal(navigator.state.currentSession.messages.length, 0,
+      "navigating to another conversation must not promote an unrelated draft");
+  } finally { dom.window.close(); }
+});
+
+test("ChatGPT SPA navigation handles reused turn nodes and route changes observed during collection", async () => {
+  const dom = await bootChatGPT(new IDBFactory(), chatGPTTurn(0, "a-user", "Conversation A"));
+  try {
+    const navigator = dom.window.__AI_CONVERSATION_NAVIGATOR__;
+    const first = navigator.state.currentSession;
+    const turn = dom.window.document.querySelector("[data-talvt-turn-state]");
+    // Bypass our History wrapper to model another router replacing it.
+    dom.reconfigure({ url: "https://chatgpt.com/c/conversation-b" });
+    navigator.collect();
+    assert.equal(navigator.state.currentSession.id, "conversation-b");
+    assert.equal(navigator.state.currentSession.messages.length, 0);
+    const template = dom.window.document.createElement("div");
+    template.innerHTML = chatGPTTurn(0, "b-user", "Conversation B");
+    turn.innerHTML = template.firstElementChild.innerHTML;
+    navigator.collect();
+    assert.equal(navigator.state.currentSession.messageMap.get("0|user").content, "Conversation B");
+    assert.equal(first.messages.length, 2);
+    assert.equal(turn.dataset.acnSession, "conversation-b");
   } finally { dom.window.close(); }
 });

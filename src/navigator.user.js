@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AI Conversation Navigator
 // @namespace    https://github.com/local/ai-conversation-navigator
-// @version      0.5.3
+// @version      0.5.4
 // @description  AI conversation collection, outline, coverage, persistence, and export
 // @match        https://m365.cloud.microsoft/*
 // @match        https://copilot.cloud.microsoft/*
@@ -19,7 +19,7 @@
   }
 
   const PANEL_ID = "ai-conversation-navigator";
-  const SCRIPT_VERSION = "0.5.3";
+  const SCRIPT_VERSION = "0.5.4";
   const STORAGE_NAME = "ai-conversation-navigator";
   const SESSION_STORE = "sessions";
   const SAVE_DELAY_MS = 800;
@@ -36,7 +36,7 @@
   };
 
   let panel = null;
-  let saveTimer = 0;
+  const saveTimers = new Map();
   class CopilotProvider {
     match() {
       return location.hostname === "m365.cloud.microsoft" ||
@@ -272,11 +272,20 @@
     }
 
     getScrollSelector(index) {
-      return `[data-talvt-turn-state][data-acn-index="${index}"]`;
+      return `[data-talvt-turn-state][data-acn-index="${index}"][data-acn-session=${JSON.stringify(state.currentConversationId)}]`;
     }
 
     getMessageNodes() {
-      return Array.from(document.querySelectorAll("[data-talvt-turn-state]"));
+      return Array.from(document.querySelectorAll("[data-talvt-turn-state]"))
+        .filter((node) => {
+          // The URL can change before React removes the outgoing conversation.
+          // A reused node is eligible again once its message identity changes.
+          const owner = node.dataset.acnSession;
+          const source = this.getStableNodeKey(node) || this.extractUserContent(node) ||
+            node.textContent.trim();
+          return !owner || owner === state.currentConversationId ||
+            node.dataset.acnSource !== source;
+        });
     }
 
     getOutermostMatches(node, selector) {
@@ -365,6 +374,7 @@
         const rawIndex = node.getAttribute("data-acn-index");
         const parsedIndex = rawIndex === null || rawIndex === "" ? NaN : Number(rawIndex);
         const stableKey = this.getStableNodeKey(node);
+        const nodeSource = stableKey || this.extractUserContent(node) || node.textContent.trim();
         let index = null;
 
         if (stableKey && stableKeys.has(stableKey)) {
@@ -383,7 +393,7 @@
         }
 
         if (index === null && Number.isInteger(parsedIndex) && parsedIndex >= 0 &&
-          node.dataset.acnSession === session.id && node.dataset.acnSource === stableKey) {
+          node.dataset.acnSession === session.id && node.dataset.acnSource === nodeSource) {
           index = parsedIndex;
         }
 
@@ -409,7 +419,7 @@
         }
         node.dataset.acnIndex = String(index);
         node.dataset.acnSession = session.id;
-        node.dataset.acnSource = stableKey;
+        node.dataset.acnSource = nodeSource;
       });
 
       session.stableNodeKeys = stableKeys;
@@ -624,6 +634,9 @@
   }
 
   function collect() {
+    // Route changes must be handled before a DOM-triggered collection, rather
+    // than waiting for the periodic route check.
+    if (synchronizeRoute()) return;
     const provider = activeProvider();
     const session = state.currentSession;
 
@@ -698,8 +711,29 @@
     return left.role === "user" ? -1 : 1;
   }
 
-  function switchSession(id, title) {
+  function switchSession(id, title, promoteDraft = false) {
     let session = state.sessions.get(id);
+    const provider = activeProvider();
+    const previous = state.currentSession;
+
+    if (provider?.getPlatform() === "chatgpt") {
+      if (id === "unknown") {
+        // Each visit to New chat starts an independent, empty conversation.
+        session = createSession(id, title);
+        state.sessions.set(id, session);
+      } else if (promoteDraft && !session && previous?.id === "unknown") {
+        // ChatGPT assigns /c/<id> after the first message. Preserve that draft
+        // and transfer its DOM ownership to the newly assigned conversation.
+        session = previous;
+        session.id = id;
+        state.sessions.delete("unknown");
+        state.sessions.set(id, session);
+        document.querySelectorAll('[data-acn-session="unknown"]').forEach((node) => {
+          node.dataset.acnSession = id;
+        });
+        scheduleSave(session);
+      }
+    }
 
     if (!session) {
       session = createSession(id, title);
@@ -714,23 +748,33 @@
 
     state.currentConversationId = id;
     state.currentSession = session;
+    state.autoScrolling = false;
     closePreview();
     collect();
     renderPanel();
   }
 
-  function monitorRoute() {
-    setInterval(() => {
-      const provider = activeProvider();
-      if (!provider) {
-        return;
-      }
+  function synchronizeRoute({ promoteDraft = false } = {}) {
+    if (!state.ready) return false;
+    const provider = activeProvider();
+    if (!provider) return false;
+    const id = provider.getConversationId();
+    if (id === state.currentConversationId) return false;
+    switchSession(id, provider.getConversationTitle(), promoteDraft);
+    return true;
+  }
 
-      const id = provider.getConversationId();
-      if (id !== state.currentConversationId) {
-        switchSession(id, provider.getConversationTitle());
-      }
-    }, ROUTE_CHECK_MS);
+  function monitorRoute() {
+    for (const method of ["pushState", "replaceState"]) {
+      const original = history[method];
+      history[method] = function (...args) {
+        const result = Reflect.apply(original, this, args);
+        synchronizeRoute({ promoteDraft: method === "replaceState" });
+        return result;
+      };
+    }
+    window.addEventListener("popstate", synchronizeRoute);
+    setInterval(synchronizeRoute, ROUTE_CHECK_MS);
   }
 
   function monitorDom() {
@@ -817,12 +861,14 @@
   }
 
   function scheduleSave(session) {
-    clearTimeout(saveTimer);
-    saveTimer = setTimeout(() => {
+    const id = session.id;
+    clearTimeout(saveTimers.get(id));
+    saveTimers.set(id, setTimeout(() => {
+      saveTimers.delete(id);
       saveSession(session).catch((error) => {
         console.warn("[AI Conversation Navigator] save failed", error);
       });
-    }, SAVE_DELAY_MS);
+    }, SAVE_DELAY_MS));
   }
 
   async function saveSession(session) {
