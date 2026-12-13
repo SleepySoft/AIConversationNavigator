@@ -642,7 +642,7 @@ async function bootChatGPT(factory, markup) {
   return dom;
 }
 
-test("ChatGPT refresh matches legacy cached turns before temporary search-unit numbers", async () => {
+test("ChatGPT refresh keeps rebuilt legacy turns stable across temporary search-unit numbers", async () => {
   const factory = new IDBFactory();
   await sessionRecord(factory, {
     id: "refresh-test", platform: "chatgpt", title: "Refresh test",
@@ -791,5 +791,55 @@ test("ChatGPT SPA navigation handles reused turn nodes and route changes observe
     assert.equal(navigator.state.currentSession.messageMap.get("0|user").content, "Conversation B");
     assert.equal(first.messages.length, 2);
     assert.equal(turn.dataset.acnSession, "conversation-b");
+  } finally { dom.window.close(); }
+});
+
+test("ChatGPT rebuilds previously contaminated disk caches and preserves an exportable backup", async () => {
+  const factory = new IDBFactory();
+  const messages = [];
+  for (let index = 0; index < 5; index++) {
+    messages.push({ index, role: "user", content: index === 4 ? "Current question" : `Foreign question ${index}` });
+    messages.push({ index, role: "assistant", content: `Answer ${index}` });
+  }
+  await sessionRecord(factory, {
+    id: "refresh-test", platform: "chatgpt", title: "Contaminated cache", messages,
+    stableNodeKeys: [["user:current-user", 4]]
+  });
+  let dom = await bootChatGPT(factory, chatGPTTurn(4, "current-user", "Current question", "Current answer"));
+  try {
+    const navigator = dom.window.__AI_CONVERSATION_NAVIGATOR__;
+    const session = navigator.state.currentSession;
+    assert.equal(session.messages.length, 2, "foreign disk records are not restored into the outline");
+    assert.equal(session.messageMap.get("0|user").content, "Current question");
+    assert.equal(dom.window.document.querySelectorAll(".acn-outline-item").length, 1);
+    assert.equal(session.recoveryBackup.messages.length, 10, "previous data is retained reversibly");
+    let blob;
+    dom.window.URL.createObjectURL = (value) => { blob = value; return "blob:cache-backup"; };
+    dom.window.URL.revokeObjectURL = () => {};
+    dom.window.HTMLAnchorElement.prototype.click = () => {};
+    dom.window.document.querySelector('[data-action="export-cache-backup"]').click();
+    const reader = new dom.window.FileReader();
+    const exported = await new Promise((resolve) => {
+      reader.onload = () => resolve(reader.result);
+      reader.readAsText(blob);
+    });
+    assert.match(exported, /Foreign question 0/);
+    navigator.exportMarkdown();
+    const activeExport = await new Promise((resolve) => {
+      reader.onload = () => resolve(reader.result);
+      reader.readAsText(blob);
+    });
+    assert.match(activeExport, /Current question/);
+    assert.doesNotMatch(activeExport, /Foreign question/);
+    await waitFor(async () => (await sessionRecord(factory))?.recoveryBackup?.messages?.length === 10,
+      "the clean cache and backup are saved together", 2500);
+  } finally { dom.window.close(); }
+  dom = await bootChatGPT(factory, "");
+  try {
+    const session = dom.window.__AI_CONVERSATION_NAVIGATOR__.state.currentSession;
+    assert.equal(session.messages.length, 2, "verified unloaded cache remains available on a later reload");
+    assert.equal(session.messageMap.get("0|user").content, "Current question");
+    assert.equal(session.recoveryBackup.messages.length, 10);
+    assert.equal(dom.window.document.querySelectorAll(".acn-outline-item").length, 1);
   } finally { dom.window.close(); }
 });

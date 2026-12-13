@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AI Conversation Navigator
 // @namespace    https://github.com/local/ai-conversation-navigator
-// @version      0.5.4
+// @version      0.5.5
 // @description  AI conversation collection, outline, coverage, persistence, and export
 // @match        https://m365.cloud.microsoft/*
 // @match        https://copilot.cloud.microsoft/*
@@ -19,7 +19,8 @@
   }
 
   const PANEL_ID = "ai-conversation-navigator";
-  const SCRIPT_VERSION = "0.5.4";
+  const SCRIPT_VERSION = "0.5.5";
+  const CHATGPT_CACHE_VERSION = 1;
   const STORAGE_NAME = "ai-conversation-navigator";
   const SESSION_STORE = "sessions";
   const SAVE_DELAY_MS = 800;
@@ -398,7 +399,7 @@
         }
 
         if (index === null) {
-          const turn = this.getTurnNumber(node);
+          const turn = session.recoveringCache ? null : this.getTurnNumber(node);
           // Search-unit turn numbers are rendering hints, not persistent IDs.
           // Never overwrite a cached turn merely because this hint was reused.
           if (turn !== null && (session.messages.length === 0 || turn <= nextIndex) &&
@@ -514,6 +515,7 @@
       id,
       title,
       platform,
+      cacheVersion: platform === "chatgpt" ? CHATGPT_CACHE_VERSION : 0,
       messages: [],
       messageMap: new Map(),
       visibleMap: new Map(),
@@ -748,6 +750,10 @@
 
     state.currentConversationId = id;
     state.currentSession = session;
+    if (session.cacheNeedsSave) {
+      delete session.cacheNeedsSave;
+      scheduleSave(session);
+    }
     state.autoScrolling = false;
     closePreview();
     collect();
@@ -816,7 +822,7 @@
   }
 
   function serializeSession(session) {
-    const { stableNodeKeys, ...record } = session;
+    const { stableNodeKeys, recoveringCache, cacheNeedsSave, ...record } = session;
 
     return {
       ...record,
@@ -856,6 +862,31 @@
     );
     session.createdAt = record.createdAt || session.createdAt;
     session.updatedAt = record.updatedAt || session.updatedAt;
+    if (session.platform === "chatgpt") {
+      session.cacheVersion = CHATGPT_CACHE_VERSION;
+      session.recoveryBackup = record.recoveryBackup || null;
+      session.recoveringCache = Boolean(session.recoveryBackup);
+      if (record.cacheVersion !== CHATGPT_CACHE_VERSION) {
+        // Older versions could persist messages under the wrong conversation.
+        // Their membership cannot be inferred from cached text. Keep a backup
+        // instead of mixing unverified history with newly collected messages.
+        if (session.messages.length && !session.recoveryBackup) {
+          session.recoveryBackup = {
+            id: session.id,
+            title: session.title,
+            platform: session.platform,
+            messages: session.messages,
+            createdAt: session.createdAt,
+            updatedAt: session.updatedAt
+          };
+        }
+        session.messages = [];
+        session.messageMap = new Map();
+        session.stableNodeKeys = new Map();
+        session.recoveringCache = true;
+        session.cacheNeedsSave = true;
+      }
+    }
     calculateCoverage(session);
     return session;
   }
@@ -1370,6 +1401,9 @@
 
       if (action === "export") {
         exportMarkdown();
+      } else if (action === "export-cache-backup") {
+        const backup = state.currentSession?.recoveryBackup;
+        if (backup) exportMarkdown({ ...backup, title: `${backup.title} (previous cache)` });
       } else if (action === "autoscroll") {
         await toggleAutoScroll();
       } else if (action === "goto") {
@@ -1469,12 +1503,14 @@
           ${missing.length ? `Missing: ${escapeHtml(missing.join(", "))}` : "Coverage complete"}
         </p>
         ${legacyReplies ? `<p>${legacyReplies} cached replies may need recapture. Reload this page and try Auto scroll to refresh their formatting.</p>` : ""}
+        ${session.recoveryBackup ? `<p>Previous cache saved separately. Use Auto scroll to recapture this conversation, or Export previous cache to keep the old content.</p>` : ""}
       </div>
       <div class="acn-section">
         <h3>Actions</h3>
         <div class="acn-actions">
           <button type="button" data-action="export">Export MD</button>
           <button type="button" data-action="autoscroll">${state.autoScrolling ? "Stop scroll" : "Auto scroll"}</button>
+          ${session.recoveryBackup ? `<button type="button" data-action="export-cache-backup">Export previous cache</button>` : ""}
         </div>
       </div>
       <div class="acn-section acn-outline-section">
@@ -1722,8 +1758,7 @@
     });
   }
 
-  function exportMarkdown() {
-    const session = state.currentSession;
+  function exportMarkdown(session = state.currentSession) {
     if (!session) {
       return;
     }
