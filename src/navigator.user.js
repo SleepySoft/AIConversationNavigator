@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AI Conversation Navigator
 // @namespace    https://github.com/local/ai-conversation-navigator
-// @version      0.5.1
+// @version      0.5.3
 // @description  AI conversation collection, outline, coverage, persistence, and export
 // @match        https://m365.cloud.microsoft/*
 // @match        https://copilot.cloud.microsoft/*
@@ -19,7 +19,7 @@
   }
 
   const PANEL_ID = "ai-conversation-navigator";
-  const SCRIPT_VERSION = "0.5.1";
+  const SCRIPT_VERSION = "0.5.3";
   const STORAGE_NAME = "ai-conversation-navigator";
   const SESSION_STORE = "sessions";
   const SAVE_DELAY_MS = 800;
@@ -299,6 +299,10 @@
     }
 
     getStableNodeKey(node) {
+      const user = node.querySelector('[data-chatgpt-search-unit-key$=":user"]');
+      const userId = user?.getAttribute("data-chatgpt-search-message-ids") ||
+        node.querySelector('[data-message-author-role="user"][data-message-id]')?.getAttribute("data-message-id");
+      if (userId) return `user:${userId}`;
       const ids = Array.from(node.querySelectorAll("[data-chatgpt-search-message-ids]"))
         .map((element) => element.getAttribute("data-chatgpt-search-message-ids"))
         .filter(Boolean);
@@ -341,11 +345,13 @@
         return nodes;
       }
 
-      const usersByContent = new Map(
-        session.messages
-          .filter((message) => message.role === "user")
-          .map((message) => [message.content, message.index])
-      );
+      const normalize = (content) => content.replace(/\s+/g, " ").trim();
+      const usersByContent = new Map();
+      for (const message of session.messages.filter((message) => message.role === "user")) {
+        const content = normalize(message.content);
+        if (!usersByContent.has(content)) usersByContent.set(content, []);
+        usersByContent.get(content).push(message.index);
+      }
       const stableKeys = session.stableNodeKeys instanceof Map
         ? session.stableNodeKeys
         : new Map();
@@ -361,22 +367,33 @@
         const stableKey = this.getStableNodeKey(node);
         let index = null;
 
-        if (Number.isInteger(parsedIndex) && parsedIndex >= 0) {
-          index = parsedIndex;
-        } else if (stableKey && stableKeys.has(stableKey)) {
+        if (stableKey && stableKeys.has(stableKey)) {
           index = stableKeys.get(stableKey);
         }
 
         if (index === null) {
-          index = this.getTurnNumber(node);
+          const userContent = normalize(this.extractUserContent(node));
+          const candidates = usersByContent.get(userContent) || [];
+          index = candidates.find((candidate) => !assigned.has(candidate) &&
+            // Equal prompts can be separate turns. A known user ID takes
+            // precedence over text, even when both replies are identical.
+            !Array.from(stableKeys).some(([key, value]) =>
+              value === candidate && key.startsWith("user:") &&
+              stableKey.startsWith("user:") && key !== stableKey)) ?? null;
+        }
+
+        if (index === null && Number.isInteger(parsedIndex) && parsedIndex >= 0 &&
+          node.dataset.acnSession === session.id && node.dataset.acnSource === stableKey) {
+          index = parsedIndex;
         }
 
         if (index === null) {
-          const { userNodes } = this.getContentTargets(node);
-          const userContent = this.extractUserContent(node, userNodes);
-          if (userContent && usersByContent.has(userContent)) {
-            index = usersByContent.get(userContent);
-          }
+          const turn = this.getTurnNumber(node);
+          // Search-unit turn numbers are rendering hints, not persistent IDs.
+          // Never overwrite a cached turn merely because this hint was reused.
+          if (turn !== null && (session.messages.length === 0 || turn <= nextIndex) &&
+            !session.messageMap.has(`${turn}|user`) &&
+            !session.messageMap.has(`${turn}|assistant`)) index = turn;
         }
 
         if (index === null || assigned.has(index)) {
@@ -385,10 +402,14 @@
         }
 
         assigned.add(index);
-        if (stableKey) {
+        nextIndex = Math.max(nextIndex, index + 1);
+        if (stableKey && stableKeys.get(stableKey) !== index) {
           stableKeys.set(stableKey, index);
+          scheduleSave(session);
         }
         node.dataset.acnIndex = String(index);
+        node.dataset.acnSession = session.id;
+        node.dataset.acnSource = stableKey;
       });
 
       session.stableNodeKeys = stableKeys;
@@ -755,6 +776,7 @@
 
     return {
       ...record,
+      stableNodeKeys: Array.from(stableNodeKeys.entries()),
       messageMap: Array.from(session.messageMap.entries()),
       visibleMap: []
     };
@@ -783,6 +805,11 @@
 
     session.messages = Array.from(messageMap.values()).sort(sortMessages);
     session.messageMap = messageMap;
+    session.stableNodeKeys = new Map(
+      (Array.isArray(record.stableNodeKeys) ? record.stableNodeKeys : [])
+        .filter((entry) => Array.isArray(entry) && typeof entry[0] === "string" &&
+          Number.isInteger(entry[1]) && entry[1] >= 0)
+    );
     session.createdAt = record.createdAt || session.createdAt;
     session.updatedAt = record.updatedAt || session.updatedAt;
     calculateCoverage(session);
@@ -1524,6 +1551,7 @@
       </div>
     `;
     preview.hidden = false;
+    window.__ACN_PREVIEW_RENDERER__?.renderDiagrams?.(preview);
     preview.querySelector("button[data-action=\"close-preview\"]").focus();
   }
 

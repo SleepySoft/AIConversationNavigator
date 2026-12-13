@@ -1,6 +1,7 @@
 import TurndownService from "turndown";
 import { gfm } from "turndown-plugin-gfm";
 import { MathMLToLaTeX } from "mathml-to-latex";
+import { svgImageUrl, normalizeSvgImageUrl } from "../svg-image.js";
 
 // Shared DOM-to-Markdown extraction for provider adapters. Each provider
 // builds its own Turndown instance so per-site quirks stay local, while the
@@ -64,11 +65,27 @@ export function createMarkdownExtractor(label) {
 
   const richContentSelector = [
     "h1,h2,h3,h4,h5,h6,p,ul,ol,pre,code,table,blockquote,a,strong,em",
-    "math,.katex,[data-latex],[data-tex],[data-d-component]"
+    "math,.katex,[data-latex],[data-tex],[data-d-component],svg,img"
   ].join(",");
 
   function extractAssistantContent(element) {
-    const plainText = () => (element.innerText || element.textContent || "").trim();
+    const original = element;
+    const plainText = () => (original.innerText || original.textContent || "").trim();
+    element = element.cloneNode(true);
+    // Convert before Turndown so a shape-only SVG isn't discarded as blank.
+    element.querySelectorAll("svg").forEach((svg) => {
+      if (svg.parentElement?.closest("svg")) return;
+      const url = svgImageUrl(svg.outerHTML);
+      if (!url) return;
+      const image = element.ownerDocument.createElement("img");
+      image.src = url;
+      image.alt = svg.getAttribute("aria-label") || svg.querySelector("title")?.textContent || "";
+      svg.replaceWith(image);
+    });
+    element.querySelectorAll('img[src^="data:image/svg+xml"]').forEach((image) => {
+      const url = normalizeSvgImageUrl(image.getAttribute("src"));
+      if (url) image.setAttribute("src", url);
+    });
     if (!element.querySelector(richContentSelector)) {
       return { content: plainText(), format: "text" };
     }

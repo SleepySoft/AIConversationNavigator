@@ -11,6 +11,7 @@ function createRenderer() {
     runScripts: "outside-only"
   });
   const bundle = readFileSync(path.join(__dirname, "../dist/preview-renderer.js"), "utf8");
+  dom.window.TextDecoder = TextDecoder;
   dom.window.eval(bundle);
   const adapter = readFileSync(path.join(__dirname, "../dist/providers/copilot-markdown.js"), "utf8");
   dom.window.eval(adapter);
@@ -23,7 +24,7 @@ function createRenderer() {
 
 async function waitFor(condition, message, timeoutMs = 1000) {
   const deadline = Date.now() + timeoutMs;
-  while (!condition()) {
+  while (!await condition()) {
     if (Date.now() >= deadline) {
       assert.fail(message);
     }
@@ -92,6 +93,56 @@ test("keeps code literal and escapes raw HTML", () => {
   assert.match(root.textContent, /\$\$not math\$\$/);
   assert.equal(root.querySelector("script"), null);
   assert.equal(root.querySelector('a[href^="javascript:"]'), null);
+  dom.window.close();
+});
+
+test("renders SVG data images, preserves marker references and removes active content", () => {
+  const { dom, renderer } = createRenderer();
+  const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 340 224" onload="alert(1)">' +
+    '<script>alert(1)</script><defs><marker id="ar"><path d="M0 0L6 3L0 6"/></marker></defs>' +
+    '<path d="M0 0L100 100" marker-end="url(#ar)"/><text>目标状态</text></svg>';
+  for (const url of [
+    `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg).replaceAll("(", "%28").replaceAll(")", "%29")}`,
+    `data:image/svg+xml;base64,${Buffer.from(svg).toString("base64")}`
+  ]) {
+    const root = dom.window.document.createElement("div");
+    root.innerHTML = renderer.renderMarkdown(`![diagram](${url})`);
+    const image = root.querySelector("img");
+    assert.ok(image, root.innerHTML);
+    const decoded = decodeURIComponent(image.src.split(",")[1]);
+    assert.match(decoded, /目标状态/);
+    assert.match(decoded, /marker-end="url\(#ar\)"/);
+    assert.doesNotMatch(decoded, /onload|<script/);
+  }
+  assert.doesNotMatch(renderer.renderMarkdown("![](data:image/svg+xml,%ZZ)"), /<img/);
+  assert.doesNotMatch(renderer.renderMarkdown("[unsafe](data:image/svg+xml,%3Csvg%2F%3E)"), /href="data:/);
+  dom.window.close();
+});
+
+test("renders Mermaid locally and preserves invalid diagram source", async () => {
+  const { dom, renderer } = createRenderer();
+  dom.window.SVGElement.prototype.getBBox = function () {
+    return { x: 0, y: 0, width: (this.textContent || "").length * 8, height: 16 };
+  };
+  dom.window.SVGElement.prototype.getComputedTextLength = function () {
+    return (this.textContent || "").length * 8;
+  };
+  const root = dom.window.document.createElement("div");
+  root.innerHTML = renderer.renderMarkdown('```mermaid\nflowchart LR\nA[目标状态] --> B[实际结果]\n```\n\n```mermaid\ninvalid diagram\n```\n\n```js\nconst x = 1;\n```');
+  dom.window.document.body.append(root);
+  await renderer.renderDiagrams(root);
+  const blocks = root.querySelectorAll(".acn-mermaid");
+  assert.equal(blocks[0].dataset.rendered, "true", blocks[0].innerHTML);
+  const svg = decodeURIComponent(blocks[0].querySelector("img").src.split(",")[1]);
+  assert.match(svg, /目标状态/);
+  assert.match(svg, /<style/);
+  assert.doesNotMatch(svg, /foreignObject/);
+  assert.equal(blocks[1].dataset.rendered, "error");
+  assert.equal(blocks[1].querySelector("code").textContent.trim(), "invalid diagram");
+  assert.match(root.querySelector("code.language-js").textContent, /const x/);
+  await renderer.renderDiagrams(root);
+  assert.equal(blocks[1].querySelectorAll("p").length, 1);
+  assert.equal(dom.window.document.querySelector('[id^="acn-mermaid-"]'), null);
   dom.window.close();
 });
 
@@ -376,6 +427,29 @@ function createChatGPTAdapter() {
   };
 }
 
+test("captures ChatGPT SVG diagrams, SVG images and Mermaid source as portable Markdown", () => {
+  const { dom, chatgpt } = createChatGPTAdapter();
+  const response = dom.window.document.createElement("div");
+  response.innerHTML = `<div data-markdown-text-style="assistant-message">
+    <svg data-d-component="svg" viewBox="0 0 340 224"><text>控制机制</text><path marker-end="url(#ar)"/></svg>
+    <svg viewBox="0 0 10 10"><circle cx="5" cy="5" r="2"/></svg>
+    <img alt="existing" src="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%3E%3Cpath%20marker-end%3D%22url(%23ar)%22%2F%3E%3C%2Fsvg%3E">
+    <pre><code class="language-mermaid">graph LR\nA--&gt;B</code></pre>
+    <button>Copy</button></div>`;
+  const extracted = chatgpt.extractAssistantContent(response);
+  assert.equal(extracted.format, "markdown");
+  assert.equal((extracted.content.match(/!\[/g) || []).length, 3);
+  assert.match(extracted.content, /```mermaid\ngraph LR\nA-->B\n```/);
+  assert.doesNotMatch(extracted.content, /url\(/);
+  assert.ok(response.querySelector("svg"), "extraction leaves the page unchanged");
+  dom.window.eval(readFileSync(path.join(__dirname, "../dist/preview-renderer.js"), "utf8"));
+  const root = dom.window.document.createElement("div");
+  root.innerHTML = dom.window.__ACN_PREVIEW_RENDERER__.renderMarkdown(extracted.content);
+  assert.equal(root.querySelectorAll("img").length, 3, extracted.content);
+  assert.match(decodeURIComponent(root.querySelector("img").src), /控制机制/);
+  dom.window.close();
+});
+
 test("converts ChatGPT DIL response content and strips action chrome", () => {
   const { dom, chatgpt } = createChatGPTAdapter();
   const response = dom.window.document.createElement("div");
@@ -524,4 +598,101 @@ test("records a ChatGPT image-only user turn via its attachment block", async ()
   assert.equal(session.messageMap.get("0|assistant")?.content, "看到了截图。");
   assert.equal(session.coverage.progress, 100);
   dom.window.close();
+});
+
+function chatGPTTurn(turn, userId, prompt, reply = "Answer", responseId = "answer") {
+  return `<div data-talvt-turn-state="complete">
+    <div data-chatgpt-search-unit-key="fallback-turn-${turn}:0:user" data-chatgpt-search-message-ids="${userId}">
+      <div data-user-message-bubble="true">${prompt}</div>
+    </div>
+    <div data-chatgpt-search-unit-key="fallback-turn-${turn}:2:assistant" data-chatgpt-search-message-ids="${responseId}">
+      <div data-response-body="${responseId}">${reply}</div>
+    </div>
+  </div>`;
+}
+
+async function sessionRecord(factory, record) {
+  return new Promise((resolve, reject) => {
+    const request = factory.open("ai-conversation-navigator", 1);
+    request.onupgradeneeded = () => request.result.createObjectStore("sessions", { keyPath: "id" });
+    request.onerror = () => reject(request.error);
+    request.onsuccess = () => {
+      const db = request.result;
+      const transaction = db.transaction("sessions", record ? "readwrite" : "readonly");
+      const store = transaction.objectStore("sessions");
+      const operation = record ? store.put(record) : store.get("refresh-test");
+      transaction.oncomplete = () => { db.close(); resolve(operation.result); };
+      transaction.onerror = () => { db.close(); reject(transaction.error); };
+    };
+  });
+}
+
+async function bootChatGPT(factory, markup) {
+  const dom = new JSDOM(`<!doctype html><title>Refresh test</title><body><main>${markup}</main></body>`, {
+    url: "https://chatgpt.com/c/refresh-test",
+    runScripts: "outside-only"
+  });
+  Object.defineProperty(dom.window.HTMLElement.prototype, "innerText", {
+    get() { return this.textContent; }
+  });
+  dom.window.indexedDB = factory;
+  dom.window.eval(readFileSync(path.join(__dirname, "../src/navigator.user.js"), "utf8"));
+  await waitFor(() => dom.window.__AI_CONVERSATION_NAVIGATOR__.state.currentSession,
+    "restored conversation is ready");
+  return dom;
+}
+
+test("ChatGPT refresh matches legacy cached turns before temporary search-unit numbers", async () => {
+  const factory = new IDBFactory();
+  await sessionRecord(factory, {
+    id: "refresh-test", platform: "chatgpt", title: "Refresh test",
+    messages: [
+      { index: 0, role: "user", content: "First question" },
+      { index: 0, role: "assistant", content: "First answer" },
+      { index: 1, role: "user", content: "Second question" },
+      { index: 1, role: "assistant", content: "Second answer" }
+    ]
+  });
+  for (let refresh = 0; refresh < 3; refresh++) {
+    const dom = await bootChatGPT(factory,
+      chatGPTTurn(20 + refresh * 2, "u-1", "First  question", "First answer", `a-${refresh}`) +
+      chatGPTTurn(21 + refresh * 2, "u-2", "Second question", "Second answer", `b-${refresh}`));
+    try {
+      const navigator = dom.window.__AI_CONVERSATION_NAVIGATOR__;
+      for (let i = 0; i < 3; i++) navigator.collect();
+      assert.equal(navigator.state.currentSession.messages.length, 4);
+      assert.deepEqual(Array.from(dom.window.document.querySelectorAll("[data-talvt-turn-state]"),
+        (node) => node.dataset.acnIndex), ["0", "1"]);
+      assert.equal(dom.window.document.querySelectorAll(".acn-outline-item").length, 2);
+      assert.equal(navigator.state.currentSession.coverage.progress, 100);
+      await waitFor(async () => (await sessionRecord(factory))?.stableNodeKeys?.length === 2,
+        "message identities are persisted even when only identity metadata changes", 2500);
+    } finally {
+      dom.window.close();
+    }
+  }
+});
+
+test("ChatGPT retains repeated prompts and stable indexes across partial reloads and changed replies", async () => {
+  const factory = new IDBFactory();
+  let dom = await bootChatGPT(factory,
+    chatGPTTurn(0, "u-1", "Same question") + chatGPTTurn(1, "u-2", "Same question"));
+  try {
+    assert.equal(dom.window.__AI_CONVERSATION_NAVIGATOR__.state.currentSession.messages.length, 4);
+    await waitFor(async () => (await sessionRecord(factory))?.stableNodeKeys?.length === 2,
+      "both distinct user identities are saved", 2500);
+  } finally { dom.window.close(); }
+  dom = await bootChatGPT(factory, chatGPTTurn(0, "u-2", "Same question", "A longer regenerated answer", "new-answer-id"));
+  try {
+    const navigator = dom.window.__AI_CONVERSATION_NAVIGATOR__;
+    assert.equal(navigator.state.currentSession.messages.length, 4);
+    assert.equal(dom.window.document.querySelector("[data-talvt-turn-state]").dataset.acnIndex, "1");
+    assert.equal(navigator.state.currentSession.messageMap.get("1|assistant").content, "A longer regenerated answer");
+    dom.window.document.querySelector("main").insertAdjacentHTML("beforeend", chatGPTTurn(0, "u-3", "Same question"));
+    navigator.collect();
+    assert.equal(navigator.state.currentSession.messages.length, 6);
+    assert.equal(navigator.state.currentSession.messageMap.get("2|user").content, "Same question");
+    navigator.collect();
+    assert.equal(navigator.state.currentSession.messages.length, 6);
+  } finally { dom.window.close(); }
 });

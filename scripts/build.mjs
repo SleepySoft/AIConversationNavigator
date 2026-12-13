@@ -72,10 +72,14 @@ const licenses = [
   ["markdown-it-texmath", "license.txt"],
   ["turndown", "LICENSE"],
   ["turndown-plugin-gfm", "LICENSE"],
-  ["mathml-to-latex", "LICENSE.md"]
+  ["mathml-to-latex", "LICENSE.md"],
+  ["mermaid", "LICENSE"],
+  ["dompurify", "LICENSE"]
 ];
 await mkdir(path.join(output, "licenses"), { recursive: true });
 for (const [name, file] of licenses) {
   await cp(path.join(root, "node_modules", name, file),
     path.join(output, "licenses", `${name}.txt`));
 }
+await cp(path.join(root, "node_modules", "mermaid", "THIRD_PARTY_NOTICES"),
+  path.join(output, "licenses", "mermaid-third-party-notices.txt"));
